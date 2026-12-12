@@ -3,7 +3,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from utils.data_processing import column_types
+from utils.data_processing import apply_data_ops, standardize_categories
 from utils.models import predict_one
 from utils.ui import PINK, VIOLET, hero, note, percent, require_data, require_models, title
 
@@ -17,17 +17,10 @@ def show():
     last = st.session_state["last_model"]
     name = st.selectbox("Modèle utilisé", names, index=names.index(last), key=f"prediction_{last}")
     result = results[name]
-    features = st.session_state["df"].drop(columns=[st.session_state["target"]]).copy()
+    prep = result["preprocessor"]
     ops = result.get("data_ops", {})
-    for col, dtype in ops.get("types", {}).items():
-        if col in features.columns:
-            if dtype in ("int", "float"): features[col] = pd.to_numeric(features[col], errors="coerce")
-            elif dtype == "string": features[col] = features[col].astype("string")
-            elif dtype == "category": features[col] = features[col].astype("category")
-    for col, mapping in ops.get("category_maps", {}).items():
-        if col in features.columns: features[col] = features[col].replace(mapping)
-    features = features[result["preprocessor"].columns]
-    numeric = column_types(features)[0]
+    features = apply_data_ops(st.session_state["df"][prep.columns], {"types": ops.get("types", {})})
+    mappings = ops.get("category_maps", {})
 
     # La clé du formulaire change avec le dataset : les anciennes saisies ne sont pas réutilisées.
     dataset_id = st.session_state["file_info"]["id"][1][:8]
@@ -38,7 +31,7 @@ def show():
             series = features[column].dropna()
             key = f"input_{dataset_id}_{column}"
             with grid[i % 3]:
-                if column in numeric:
+                if column in prep.numeric:
                     integer = bool(len(series)) and bool(np.all(np.mod(series, 1) == 0))
                     default = float(series.median()) if len(series) else 0.0
                     values[column] = st.number_input(
@@ -46,8 +39,12 @@ def show():
                         step=1.0 if integer else 0.1, format="%.0f" if integer else "%.4f", key=key,
                         help=f"Dans le dataset : de {series.min():g} à {series.max():g}" if len(series) else None)
                 else:
-                    options = sorted(series.astype(str).unique()) or ["inconnu"]
-                    values[column] = st.selectbox(column, options, key=key)
+                    originals = pd.Series(series.unique())
+                    labels = standardize_categories(originals, mappings.get(column, {}))
+                    # L'interface affiche le nom standardisé, puis transmet une valeur originale au modèle.
+                    options = {str(label): original for original, label in zip(originals, labels)}
+                    selected = st.selectbox(column, sorted(options) or ["inconnu"], key=key)
+                    values[column] = options.get(selected, selected)
         submitted = st.form_submit_button("🎯 Prédire", type="primary")
 
     if submitted:

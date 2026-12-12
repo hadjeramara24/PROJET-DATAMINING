@@ -1,4 +1,6 @@
 """Les 4 modèles : KNN, Naïve Bayes, C4.5 (implémentation dédiée) et CART."""
+from copy import deepcopy
+
 import numpy as np
 import pandas as pd
 from scipy.stats import beta
@@ -7,8 +9,11 @@ from sklearn.naive_bayes import GaussianNB
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.tree import DecisionTreeClassifier
 
-from utils.data_processing import SEED, Preprocessor, column_types, prepare_xy, split_data
+from utils.data_processing import (
+    SEED, WorkflowSplit, apply_data_ops, column_types, make_preprocessor, prepare_workflow_split,
+)
 from utils.metrics import compute_metrics, confusion
+from utils.outliers import treat_workflow_split
 
 MODEL_NAMES = ["KNN", "Naïve Bayes", "C4.5", "CART"]
 MODEL_KEYS = {"KNN": "knn_model", "Naïve Bayes": "naive_bayes_model",
@@ -333,7 +338,7 @@ def cart_path(model, X, features) -> list:
 
 
 # ================================================================ KNN : meilleur K
-def search_best_k(X_raw, y, config, k_max=15) -> pd.DataFrame:
+def search_best_k(X_raw, y, config, k_max=15, *, target=None, outlier_settings=None, target_edges=None) -> pd.DataFrame:
     """Accuracy de K = 1..15 par validation croisée sur l'ENTRAÎNEMENT uniquement.
     Le prétraitement est réajusté dans chaque pli (pas de fuite de données)."""
     smallest = y.value_counts().min()
@@ -343,10 +348,18 @@ def search_best_k(X_raw, y, config, k_max=15) -> pd.DataFrame:
         splitter = KFold(5, shuffle=True, random_state=SEED)
     folds = []
     for train_idx, valid_idx in splitter.split(X_raw, y):
-        prep = Preprocessor(**config)
-        train, y_train = prep.fit_transform(X_raw.iloc[train_idx], y.iloc[train_idx])
-        valid = prep.transform(X_raw.iloc[valid_idx])
-        folds.append((train["final"], y_train, valid["final"], y.iloc[valid_idx]))
+        train, valid = X_raw.iloc[train_idx], X_raw.iloc[valid_idx]
+        y_train, y_valid = y.iloc[train_idx], y.iloc[valid_idx]
+        if target is not None:
+            if outlier_settings:
+                fold = WorkflowSplit(train, valid, y_train, y_valid, target_edges)
+                _, fold = treat_workflow_split(fold, target, outlier_settings)
+                train, valid, y_train, y_valid = fold.train, fold.test, fold.y_train, fold.y_test
+            train, valid = train.drop(columns=target), valid.drop(columns=target)
+        prep = make_preprocessor(config)
+        train_output, y_train = prep.fit_transform(train, y_train)
+        valid_output = prep.transform(valid)
+        folds.append((train_output["final"], y_train, valid_output["final"], y_valid))
     limit = min(k_max, min(len(f[0]) for f in folds))
     rows = []
     for k in range(1, limit + 1):
@@ -357,38 +370,17 @@ def search_best_k(X_raw, y, config, k_max=15) -> pd.DataFrame:
 
 # ================================================================ entraînement commun
 def train_model(name, df, target, bins, config, params=None) -> dict:
-    """Découpe 70/30, ajuste le prétraitement sur les 70 %, entraîne et évalue."""
+    """Applique le workflow, découpe les données, puis entraîne et évalue."""
     params = {**DEFAULT_PARAMS[name], **(params or {})}
-    data = df.copy()
-    prep_ops = config.get("data_ops", {})
-    for col, dtype in prep_ops.get("types", {}).items():
-        if col in data.columns and col != target:
-            if dtype == "int": data[col] = pd.to_numeric(data[col], errors="coerce").round().astype("Int64")
-            elif dtype == "float": data[col] = pd.to_numeric(data[col], errors="coerce")
-            elif dtype == "string": data[col] = data[col].astype("string")
-            elif dtype == "category": data[col] = data[col].astype("category")
-    drop_cols = [c for c in prep_ops.get("drop", []) if c in data.columns and c != target]
-    if drop_cols: data = data.drop(columns=drop_cols)
-    if prep_ops.get("duplicates", True): data = data.drop_duplicates()
-    for col, mapping in prep_ops.get("category_maps", {}).items():
-        if col in data.columns: data[col] = data[col].replace(mapping)
-    X, y = prepare_xy(data, target, bins, drop_missing=False)
+    prep_ops = deepcopy(config.get("data_ops", {}))
+    raw_split = prepare_workflow_split(df, target, bins, {**config, "data_ops": prep_ops})
+    outlier_settings = config.get("outliers_by_column", {})
+    treatment, treated = treat_workflow_split(raw_split, target, outlier_settings)
     test_size = config.get("test_size", 0.30)
-    X_train, X_test, y_train, y_test = split_data(X, y, test_size=test_size)
-    prep_config = {k: v for k, v in config.items() if k not in ("test_size", "data_ops", "missing_by_column")}
-    # Suppression des observations incomplètes par attribut, séparément dans chaque partition.
-    missing_methods = config.get("missing_by_column", {})
-    for col, method in missing_methods.items():
-        if method == "Supprimer les lignes" and col in X_train.columns:
-            keep_train = X_train[col].notna()
-            X_train, y_train = X_train.loc[keep_train], y_train.loc[keep_train]
-            keep_test = X_test[col].notna()
-            X_test, y_test = X_test.loc[keep_test], y_test.loc[keep_test]
-    if len(X_train) < 2 or len(X_test) < 1:
-        raise ValueError("La suppression des valeurs manquantes laisse trop peu de lignes dans train ou test.")
-    prep = Preprocessor(**prep_config)
-    prep.missing_by_column = {c: m for c, m in missing_methods.items() if m != "Supprimer les lignes"}
-    train, y_fit = prep.fit_transform(X_train, y_train)
+    X_train, X_test = treated.train.drop(columns=target), treated.test.drop(columns=target)
+    y_test = treated.y_test
+    prep = make_preprocessor(config)
+    train, y_fit = prep.fit_transform(X_train, treated.y_train)
     if y_fit.nunique() < 2:
         raise ValueError("Le jeu d'entraînement ne contient qu'une seule classe.")
     test = prep.transform(X_test)
@@ -399,7 +391,8 @@ def train_model(name, df, target, bins, config, params=None) -> dict:
     if name == "KNN":
         k = int(params["k"])
         if params["auto_k"]:
-            scores = search_best_k(X_train, y_train, prep_config)
+            scores = search_best_k(raw_split.train, raw_split.y_train, config, target=target,
+                                   outlier_settings=outlier_settings, target_edges=raw_split.target_edges)
             best = scores.loc[scores["Accuracy"].idxmax()]   # ex æquo : le plus petit K
             k = int(best["K"])
             extras.update(k_scores=scores, best_cv_accuracy=float(best["Accuracy"]))
@@ -422,32 +415,29 @@ def train_model(name, df, target, bins, config, params=None) -> dict:
 
     predictions = model.predict(B)
     classes = list(model.classes_)
+    labels = sorted(set(treated.y_train) | set(y_test))
     return {
         "name": name, "model": model, "preprocessor": prep, "stage": stage, "params": params,
         "features": list(A.columns), "classes": classes, "y_test": y_test,
         "y_pred": pd.Series(predictions, index=y_test.index), "proba": model.predict_proba(B),
         "metrics": compute_metrics(y_test, predictions),
-        "confusion": confusion(y_test, predictions, sorted(set(y) )),
-        "labels": sorted(set(y)), "X_test_raw": X_test, "extras": extras,
+        "confusion": confusion(y_test, predictions, labels),
+        "labels": labels, "X_test_raw": raw_split.test.loc[y_test.index].drop(columns=target), "extras": extras,
         "split": (train["final"], test["final"], y_fit, y_test),
-        "test_size": test_size, "data_ops": prep_ops,
+        "test_size": test_size, "data_ops": prep_ops, "outlier_treatment": treatment,
+        "outlier_removals": (len(raw_split.train) - len(X_train), len(raw_split.test) - len(X_test)),
     }
 
 
 def predict_one(result, observation: pd.DataFrame):
     """Prédit une observation brute avec les mêmes opérations déterministes et le prétraitement appris."""
-    observation = observation.copy()
-    ops = result.get("data_ops", {})
-    for col, dtype in ops.get("types", {}).items():
-        if col in observation.columns:
-            if dtype == "int": observation[col] = pd.to_numeric(observation[col], errors="coerce").round().astype("Int64")
-            elif dtype == "float": observation[col] = pd.to_numeric(observation[col], errors="coerce")
-            elif dtype == "string": observation[col] = observation[col].astype("string")
-            elif dtype == "category": observation[col] = observation[col].astype("category")
-    for col, mapping in ops.get("category_maps", {}).items():
-        if col in observation.columns: observation[col] = observation[col].replace(mapping)
-    observation = observation[result["preprocessor"].columns]
-    data = result["preprocessor"].transform(observation)[result["stage"]]
+    prep = result["preprocessor"]
+    observation = apply_data_ops(observation[prep.columns], result.get("data_ops", {}),
+                                 categorical=prep.categorical)
+    treatment = result.get("outlier_treatment")
+    if treatment is not None:
+        observation = treatment.transform(observation, prediction=True)
+    data = prep.transform(observation)[result["stage"]]
     proba = result["model"].predict_proba(data)[0]
     path = []
     if result["name"] == "C4.5":

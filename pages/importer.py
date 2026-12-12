@@ -4,7 +4,7 @@ import hashlib
 import streamlit as st
 from pandas.api.types import is_numeric_dtype
 
-from utils.data_processing import load_dataset, make_target
+from utils.data_processing import column_types, load_dataset, make_target
 from utils.state import keep, reset_preprocessing, set_dataset
 from utils.ui import PINK, TEXT, VIOLET, YELLOW, kpis, next_button, note, title
 
@@ -67,9 +67,14 @@ def show():
         except (ValueError, TypeError) as error:
             st.error(f"⚠️ {error}")
             return
-        if not 2 <= classes.nunique() <= 20:
+        n_classes = classes.nunique()
+        categorical = target in column_types(df[[target]])[1]
+        if n_classes < 2 or (n_classes > 20 and not categorical):
             st.error("⚠️ La cible doit avoir entre 2 et 20 classes. Choisissez une autre colonne.")
             return
+        if n_classes > 20:
+            st.warning("La cible a plus de 20 modalités. Utilisez Standardisation pour regrouper les variantes "
+                       "équivalentes avant la classification, qui accepte au maximum 20 classes.")
         if (target, bins) != (current, st.session_state["target_bins"]):
             st.session_state.update(target=target, target_bins=bins, prep_choices=None)
             reset_preprocessing()

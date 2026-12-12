@@ -1,18 +1,32 @@
 """Prétraitement progressif avec séparation train/test configurable."""
+from copy import deepcopy
+
 import pandas as pd
 import streamlit as st
-from utils.data_processing import Preprocessor, prepare_xy, split_data
+from utils.data_processing import (
+    column_types, convert_column_type, make_preprocessor, make_target, prepare_workflow_split,
+    standardize_categories, suggest_category_groups,
+)
+from utils.outliers import DEFAULT_RARITY_THRESHOLD, METHODS, fit_outlier_training, outlier_profile
 from utils.state import reset_models
 from utils.ui import dataset_chip, next_button, note, require_data, require_target, stepper, title
 
 DEFAULT = {"missing": "Médiane", "encoding": "onehot", "scaler": "standard",
-           "outliers": "none", "test_size": 0.30, "missing_by_column": {},
+           "outliers_by_column": {}, "test_size": 0.30, "missing_by_column": {},
            "data_ops": {"types": {}, "drop": [], "duplicates": True, "category_maps": {}}}
+OUTLIER_LABELS = {
+    "none": "Aucune action",
+    "remove": "Supprimer les lignes concernées",
+    "cap": "Plafonner aux bornes IQR (winsorisation)",
+    "median": "Remplacer par la médiane du Train",
+    "other": "Regrouper dans « Other »",
+    "mode": "Remplacer par la modalité la plus fréquente du Train",
+}
 
 
 def _init():
     if st.session_state.get("prep_config") is None:
-        st.session_state["prep_config"] = {**DEFAULT, "data_ops": {**DEFAULT["data_ops"]}}
+        st.session_state["prep_config"] = deepcopy(DEFAULT)
 
 
 def _preview(before, after, label):
@@ -20,10 +34,199 @@ def _preview(before, after, label):
     a, b = st.columns(2)
     with a:
         st.caption("Avant")
-        st.dataframe(before.head(8), use_container_width=True)
+        st.dataframe(before.head(8))
     with b:
         st.caption("Après")
-        st.dataframe(after.head(8), use_container_width=True)
+        st.dataframe(after.head(8))
+
+
+def _save_category_map(series, col, target, ops, mapping):
+    if any(not label for label in mapping.values()):
+        st.warning("Renseignez un nom standardisé pour chaque modalité cochée.")
+        return
+    mapping = {value: label for value, label in mapping.items() if value != label}
+    if col == target:
+        standardized = standardize_categories(series, mapping)
+        if make_target(standardized.dropna()).nunique() < 2:
+            st.warning("La variable cible doit conserver au moins deux classes distinctes.")
+            return
+    maps = ops.setdefault("category_maps", {})
+    if mapping == maps.get(col, {}):
+        st.success("Correspondances validées.")
+        return
+    if mapping:
+        maps[col] = mapping
+    else:
+        maps.pop(col, None)
+    reset_models()
+    st.rerun()
+
+
+def _show_standardization(df, target, ops):
+    _, raw_categorical = column_types(df)
+    types = ops["types"]
+    categorical = [
+        col for col in df.columns
+        if col not in ops["drop"] and (
+            types.get(col) in ("string", "category")
+            or (col in raw_categorical and types.get(col) not in ("int", "float"))
+        )
+    ]
+    if not categorical:
+        note("Aucun attribut catégoriel disponible.")
+        return
+
+    col = st.selectbox("Attribut catégoriel", categorical, key="w_standardization_column",
+                       format_func=lambda name: f"{name} (cible)" if name == target else name)
+    series = convert_column_type(df[col], types.get(col))
+    counts = series.value_counts()
+    values = counts[counts.gt(0)].index.tolist()
+    if not values:
+        note("Cette colonne ne contient aucune modalité renseignée.")
+        return
+
+    active = ops.get("category_maps", {}).get(col, {})
+    suggestions = suggest_category_groups(values, col)
+    proposed = {value: label for label, group in suggestions.items() for value in group}
+    reviewed = list(dict.fromkeys([*proposed, *active]))
+    scope = f"w_standardization_{col!r}_{types.get(col)}_{hash(tuple(active.items()))}"
+    st.caption(f"{len(values)} modalités distinctes · {len(active)} correspondances validées.")
+    if reviewed:
+        st.caption("Cochez les modalités à regrouper et modifiez leur nom standardisé si nécessaire. "
+                   "Décochez une ligne pour conserver sa valeur originale, puis validez.")
+        rows = pd.DataFrame({
+            "Modalité originale": [repr(value) for value in reviewed],
+            "Groupe proposé": [proposed.get(value, "") for value in reviewed],
+            "Nom standardisé": [active.get(value, proposed.get(value, "")) for value in reviewed],
+            "Appliquer": [value in active for value in reviewed],
+        })
+        with st.form(f"{scope}_review_form"):
+            edited = st.data_editor(rows, key=f"{scope}_review", hide_index=True,
+                                    disabled=["Modalité originale", "Groupe proposé"])
+            if st.form_submit_button("Valider les regroupements"):
+                mapping = {
+                    value: label.strip() if isinstance(label, str) else ""
+                    for value, label, approved in zip(reviewed, edited["Nom standardisé"], edited["Appliquer"])
+                    if approved
+                }
+                _save_category_map(series, col, target, ops, mapping)
+    else:
+        st.caption("Aucun regroupement proposé pour cette colonne.")
+
+    with st.expander("Définir un regroupement manuellement"):
+        with st.form(f"{scope}_manual_form"):
+            selected = st.multiselect("Modalités originales à regrouper", values, format_func=repr,
+                                      key=f"{scope}_values")
+            label = st.text_input("Nom standardisé du regroupement", key=f"{scope}_label")
+            if st.form_submit_button("Valider la correspondance manuelle"):
+                if selected:
+                    _save_category_map(series, col, target, ops, {**active, **dict.fromkeys(selected, label.strip())})
+                else:
+                    st.warning("Sélectionnez les modalités à regrouper.")
+
+
+def _show_outlier_profile(profile, kind):
+    if kind == "numeric" and profile["bounds"] is not None:
+        low, high = profile["bounds"]
+        st.write(f"**{profile['count']} valeurs aberrantes** sur {profile['total']} valeurs renseignées "
+                 f"({profile['count'] / profile['total']:.1%}).")
+        st.dataframe(pd.DataFrame([{
+            "Q1": profile["q1"], "Q3": profile["q3"], "IQR": profile["iqr"],
+            "Borne inférieure": low, "Borne supérieure": high,
+        }]), hide_index=True)
+    elif kind == "categorical" and profile["count"]:
+        counts = profile["rare"]
+        st.dataframe(pd.DataFrame({
+            "Modalité rare": [str(value) for value in counts.index],
+            "Effectif": counts.to_numpy(),
+            "Fréquence (%)": (100 * counts / profile["total"]).round(2).to_numpy(),
+        }), hide_index=True)
+    else:
+        st.caption("Aucune valeur atypique détectée pour cet attribut.")
+
+
+def _show_outliers(split, target, cfg):
+    st.caption("Diagnostic calculé sur les valeurs renseignées du Train. "
+               "Une modalité rare peut être valide. Les règles s’appliquent après validation.")
+    if cfg.get("outliers", "none") != "none":
+        st.info("L’ancienne règle IQR globale est active. La validation d’une règle par attribut la remplace.")
+        if st.button("Désactiver la règle IQR globale"):
+            cfg["outliers"] = "none"
+            reset_models()
+            st.rerun()
+
+    numeric, categorical = column_types(split.train)
+    kinds = dict.fromkeys(numeric, "numeric") | dict.fromkeys(categorical, "categorical")
+    saved = cfg.get("outliers_by_column", {})
+    profiles = {}
+    options = {}
+    for col, kind in kinds.items():
+        setting = saved.get(col, {})
+        profile = outlier_profile(split.train[col], kind, setting.get("unit", "percent"),
+                                  setting.get("threshold", DEFAULT_RARITY_THRESHOLD))
+        profiles[col] = profile
+        if profile["count"] or col in saved:
+            description = "numérique · valeurs aberrantes" if col in numeric else "catégoriel · modalités rares"
+            name = f"{col} (cible)" if col == target else col
+            options[col] = f"{name} — {description} : {profile['count']}"
+    if not options:
+        st.info("Le diagnostic n’a détecté aucune valeur aberrante ni modalité rare.")
+        return
+
+    col = st.selectbox("Attribut à examiner", list(options), format_func=options.get, key="w_outlier_column")
+    kind = kinds[col]
+    _show_outlier_profile(profiles[col], kind)
+    setting = saved.get(col, {})
+    current = setting.get("method", "none") if setting.get("kind") == kind else "none"
+    scope = f"w_outlier_{col!r}_{kind}_{current}_{setting.get('unit')}_{setting.get('threshold')}"
+    with st.form(scope):
+        method = st.selectbox("Méthode de traitement", METHODS[kind], index=METHODS[kind].index(current),
+                              format_func=OUTLIER_LABELS.get, key=f"{scope}_method")
+        confirmed = col != target
+        if col == target:
+            st.caption("Le traitement de la cible peut changer ses classes ou écarter des lignes. "
+                       "Le Train doit conserver au moins deux classes exploitables.")
+            confirmed = st.checkbox("Je valide ce traitement sur la variable cible", key=f"{scope}_target")
+        submitted = st.form_submit_button("Valider le traitement de cet attribut")
+    if submitted:
+        if method != "none" and not confirmed:
+            st.warning("Confirmez explicitement le traitement de la variable cible.")
+        else:
+            updated = saved.copy()
+            updated.pop(col, None)
+            if method != "none":
+                updated[col] = {"kind": kind, "method": method}
+                if kind == "categorical":
+                    updated[col].update(unit=setting.get("unit", "percent"),
+                                        threshold=setting.get("threshold", DEFAULT_RARITY_THRESHOLD))
+            try:
+                if method != "none":
+                    fit_outlier_training(split, target, updated)
+            except ValueError as exc:
+                st.warning(str(exc))
+            else:
+                cfg["outliers_by_column"], cfg["outliers"] = updated, "none"
+                saved = updated
+                reset_models()
+                st.success(f"Traitement validé pour « {col} ».")
+
+    if saved:
+        st.caption("Traitements validés par attribut.")
+        rows = []
+        for name, settings in saved.items():
+            if kinds.get(name) != settings["kind"]:
+                continue
+            threshold_label = "IQR"
+            if settings["kind"] == "categorical":
+                suffix = "%" if settings["unit"] == "percent" else "occurrences"
+                threshold_label = f"{settings['threshold']:g} {suffix}"
+            rows.append({"Attribut": name, "Méthode validée": OUTLIER_LABELS[settings["method"]],
+                         "Seuil validé": threshold_label})
+        if rows:
+            st.dataframe(pd.DataFrame(rows), hide_index=True)
+        if any(settings["method"] == "remove" for settings in saved.values()):
+            st.caption("Les règles de suppression filtrent le Train et le Test. Une observation à prédire "
+                       "écartée par une règle sur un attribut explicatif ne reçoit pas de prédiction.")
 
 
 def show():
@@ -34,7 +237,7 @@ def show():
     cfg = st.session_state["prep_config"]
     ops = cfg["data_ops"]
     dataset_chip(); stepper(["Importer", "Explorer", "Prétraiter", "Classifier", "Évaluer", "Prédire"], "Prétraiter", ["Importer", "Explorer"])
-    note(f"Variable cible protégée : {target}. Elle ne sera ni supprimée ni transformée.")
+    note(f"Variable cible : {target}. Vous pouvez valider ses regroupements dans Standardisation si elle est catégorielle.")
 
     st.subheader("1. Découpage apprentissage / test")
     test_pct = st.slider("Partie réservée au test (%)", 10, 30, int(cfg.get("test_size", .30)*100), 5)
@@ -55,7 +258,7 @@ def show():
             after = df.copy()
             for c, t in ops["types"].items():
                 try:
-                    after[c] = pd.to_numeric(after[c], errors="coerce").round().astype("Int64") if t == "int" else (pd.to_numeric(after[c], errors="coerce") if t == "float" else after[c].astype(t))
+                    after[c] = convert_column_type(after[c], t)
                 except (ValueError, TypeError): st.warning(f"Conversion impossible pour {c}.")
             _preview(df, after, "Types"); st.session_state["prep_config"] = cfg; reset_models()
 
@@ -75,18 +278,7 @@ def show():
         ops["duplicates"] = remove_dups; after = df.drop_duplicates() if remove_dups else df.copy(); _preview(df, after, "Doublons"); st.session_state["prep_config"] = cfg; reset_models()
 
     st.divider(); st.subheader("5. Standardisation catégorielle / fusion de classes")
-    cats = [c for c in df.select_dtypes(exclude="number").columns if c != target]
-    if cats:
-        col = st.selectbox("Attribut catégoriel", cats, key="merge_col")
-        vals = sorted(df[col].dropna().astype(str).unique())
-        if len(vals) >= 2:
-            selected = st.multiselect("Classes à fusionner", vals, key="merge_values")
-            keep_value = st.selectbox("Nom de classe à conserver", selected or vals, key="merge_keep")
-            if st.button("Appliquer la fusion"):
-                mapping = {v: keep_value for v in selected if v != keep_value}
-                ops["category_maps"].setdefault(col, {}).update(mapping)
-                after = df.copy(); after[col] = after[col].replace(mapping); _preview(df, after, f"Fusion de {col}"); st.session_state["prep_config"] = cfg; reset_models()
-    else: note("Aucun attribut catégoriel disponible.")
+    _show_standardization(df, target, ops)
 
     st.divider(); st.subheader("6. Valeurs manquantes")
     st.caption("Choisissez une méthode indépendamment pour chaque attribut. L'imputation est ajustée sur le train puis appliquée au test.")
@@ -110,57 +302,42 @@ def show():
         if cfg["scaler"] == "Aucune": cfg["scaler"] = None
         st.session_state["prep_config"] = cfg; reset_models(); note("Normalisation configurée : paramètres calculés sur le train uniquement.")
 
-    st.divider(); st.subheader("9. Valeurs aberrantes (IQR)")
-    cfg["outliers"] = st.radio("Action", ["none", "cap", "remove"], horizontal=True, index=["none","cap","remove"].index(cfg["outliers"]), format_func=lambda x: {"none":"Conserver", "cap":"Plafonner aux bornes IQR", "remove":"Supprimer les lignes"}[x])
-    if st.button("Appliquer le traitement des outliers"):
-        st.session_state["prep_config"] = cfg; reset_models(); note("Méthode configurée. Les bornes IQR seront calculées sur le train uniquement.")
+    st.divider(); st.subheader("9. Traitement des outliers")
+    split = None
+    try:
+        split = prepare_workflow_split(df, target, st.session_state.get("target_bins"), cfg)
+    except (ValueError, TypeError) as exc:
+        st.warning(f"Diagnostic indisponible : {exc}")
+    if split is not None:
+        _show_outliers(split, target, cfg)
 
     st.divider()
     if st.button("Enregistrer le workflow de prétraitement", type="primary"):
         if cfg["scaler"] == "Aucune": cfg["scaler"] = None
         st.session_state["prep_config"] = cfg; st.session_state["prep_report"] = {"config": cfg}; reset_models(); st.success("Configuration enregistrée. Vous pouvez lancer les classifications.")
-    if st.session_state.get("prep_report"):
+    if st.session_state.get("prep_report") and split is not None:
         note(f"Découpage actif : {100-test_pct}% train / {test_pct}% test. Toute modification du workflow nécessite de réentraîner les modèles.")
-        show_workflow_preview(df, target, cfg)
+        show_workflow_preview(split, target, cfg)
     next_button("Continuer vers la classification →", "Classification")
 
 
-def show_workflow_preview(df, target, cfg):
+def show_workflow_preview(split, target, cfg):
     """Aperçu réel des étapes ajustées sur la partition train uniquement."""
     st.subheader("Comparaison des étapes appliquées (aperçu train)")
     try:
-        data = df.copy()
-        ops = cfg.get("data_ops", {})
-        for col, dtype in ops.get("types", {}).items():
-            if col not in data.columns or col == target: continue
-            if dtype == "int": data[col] = pd.to_numeric(data[col], errors="coerce").round().astype("Int64")
-            elif dtype == "float": data[col] = pd.to_numeric(data[col], errors="coerce")
-            elif dtype == "string": data[col] = data[col].astype("string")
-            elif dtype == "category": data[col] = data[col].astype("category")
-        drops = [c for c in ops.get("drop", []) if c in data.columns and c != target]
-        if drops: data = data.drop(columns=drops)
-        if ops.get("duplicates", True): data = data.drop_duplicates()
-        for col, mapping in ops.get("category_maps", {}).items():
-            if col in data.columns: data[col] = data[col].replace(mapping)
-        X, y = prepare_xy(data, target, st.session_state.get("target_bins"), drop_missing=False)
-        X_train, X_test, y_train, y_test = split_data(X, y, cfg.get("test_size", .30))
-        for col, method in cfg.get("missing_by_column", {}).items():
-            if method == "Supprimer les lignes" and col in X_train.columns:
-                keep_train, keep_test = X_train[col].notna(), X_test[col].notna()
-                X_train, y_train = X_train.loc[keep_train], y_train.loc[keep_train]
-                X_test, y_test = X_test.loc[keep_test], y_test.loc[keep_test]
-        clean_cfg = {k: cfg.get(k) for k in ("missing", "encoding", "scaler", "outliers")}
-        prep = Preprocessor(**clean_cfg)
-        prep.missing_by_column = {c:m for c,m in cfg.get("missing_by_column", {}).items() if m != "Supprimer les lignes"}
-        outputs, y_fit = prep.fit_transform(X_train, y_train)
+        _, treated, y_train = fit_outlier_training(split, target, cfg.get("outliers_by_column", {}))
+        X_train = split.train.drop(columns=target)
+        prep = make_preprocessor(cfg)
+        outputs, _ = prep.fit_transform(treated.drop(columns=target), y_train)
         with st.expander("Étape 1 — Données après types, attributs, doublons et fusion catégorielle", expanded=False):
-            st.dataframe(X_train.head(8), use_container_width=True)
+            st.dataframe(X_train.head(8))
         with st.expander("Étape 2 — Valeurs manquantes et outliers (train)", expanded=True):
             _preview(X_train, outputs["clean"], "Nettoyage train")
         with st.expander("Étape 3 — Encodage (train)", expanded=False):
             _preview(outputs["clean"], outputs["encoded"], "Encodage train")
         with st.expander("Étape 4 — Normalisation (train)", expanded=False):
             _preview(outputs["encoded"], outputs["final"], "Normalisation train")
-        st.caption(f"Aperçu calculé sur {len(X_train)} lignes d'apprentissage. Le jeu test ({len(X_test)} lignes avant transformations) n'intervient pas dans le fit des imputeurs, encodeurs, bornes IQR ou scalers.")
+        st.caption(f"Aperçu calculé sur {len(X_train)} lignes d’apprentissage, dont {len(treated)} après "
+                   "traitement des outliers. Les paramètres sont ajustés sur le Train.")
     except (ValueError, TypeError, KeyError) as exc:
         st.warning(f"Aperçu indisponible : {exc}")

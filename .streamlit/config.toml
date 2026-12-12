@@ -1,9 +1,19 @@
 [theme]
 base = "dark"
-primaryColor = "#BBA7F5"
-backgroundColor = "#0E0D13"
-secondaryBackgroundColor = "#1A1922"
-textColor = "#F4F1EA"
+primaryColor = "#C9ABFF"
+backgroundColor = "#15101E"
+secondaryBackgroundColor = "#21192D"
+textColor = "#F7EFFB"
+linkColor = "#F3ACD0"
+borderColor = "#463653"
+dataframeHeaderBackgroundColor = "#30233E"
+dataframeHeaderTextColor = "#F7EFFB"
+baseRadius = "10px"
+buttonRadius = "10px"
+showWidgetBorder = true
+showSidebarBorder = true
+font = "'DM Sans':https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap"
+headingFont = "'Bricolage Grotesque':https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;600;700;800&display=swap"
 
 [client]
 showSidebarNavigation = false

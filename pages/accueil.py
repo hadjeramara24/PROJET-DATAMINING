@@ -40,8 +40,8 @@ def show():
                 value = result["metrics"]["Accuracy"]
                 st.markdown(
                     f'<div style="display:flex;justify-content:space-between"><span>{name}</span>'
-                    f'<span>{percent(value)}</span></div><div style="background:#2B2937;border-radius:9px;'
-                    f'margin:6px 0 16px"><div style="width:{100 * value:.1f}%;height:10px;border-radius:9px;'
+                    f'<span>{percent(value)}</span></div><div class="score-track">'
+                    f'<div style="width:{100 * value:.1f}%;'
                     f'background:{MODEL_COLORS[name]}"></div></div>', unsafe_allow_html=True)
     else:
         note("4 algorithmes disponibles : KNN, Naïve Bayes, C4.5 et CART. "

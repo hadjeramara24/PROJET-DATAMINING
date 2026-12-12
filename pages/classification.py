@@ -56,6 +56,10 @@ def show():
     if result["params"] != {**DEFAULT_PARAMS[name], **params}:
         note("Les paramètres ont changé : relancez le modèle pour actualiser les résultats.", "yellow")
     st.caption(f"Entraînement : {len(result['split'][2])} lignes · Test : {len(result['y_test'])} lignes · Test = {int(result.get('test_size', .3)*100)} %")
+    removed_train, removed_test = result.get("outlier_removals", (0, 0))
+    if removed_train or removed_test:
+        st.caption(f"Règles de suppression des outliers · {removed_train} lignes écartées du Train et "
+                   f"{removed_test} du Test.")
     metric_cards(result["metrics"])
     {"KNN": show_knn, "Naïve Bayes": show_naive_bayes, "C4.5": show_c45, "CART": show_cart}[name](result)
 

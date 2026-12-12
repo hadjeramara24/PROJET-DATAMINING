@@ -1,5 +1,7 @@
 """Chargement, analyse et prétraitement des données (sans dépendance à Streamlit)."""
 import io
+import unicodedata
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -55,6 +57,86 @@ def column_types(df: pd.DataFrame):
     return numeric, categorical
 
 
+# ---------------------------------------------------------------- standardisation catégorielle
+GENDER_ALIASES = {
+    "male": "Male", "m": "Male", "homme": "Male", "masculin": "Male",
+    "female": "Female", "f": "Female", "femme": "Female", "feminin": "Female",
+}
+
+
+def _category_key(value: str) -> str:
+    """Ignore la casse, les espaces superflus et les accents des lettres latines."""
+    decomposed = unicodedata.normalize("NFD", " ".join(value.lower().split()))
+    letters = []
+    latin = False
+    for char in decomposed:
+        if not unicodedata.combining(char):
+            latin = unicodedata.name(char, "").startswith("LATIN ")
+        elif latin:
+            continue
+        letters.append(char)
+    return unicodedata.normalize("NFC", "".join(letters))
+
+
+def suggest_category_groups(values, column: str) -> dict:
+    """Propose des groupes de valeurs distinctes, classées de la plus fréquente à la moins fréquente."""
+    keys = {value: _category_key(value) for value in values if isinstance(value, str)}
+    gender_labels = {GENDER_ALIASES[key] for key in keys.values() if len(key) > 1 and key in GENDER_ALIASES}
+    gender_column = _category_key(column) in {"gender", "sex", "sexe"} or len(gender_labels) == 2
+    aliases = GENDER_ALIASES if gender_column else {}
+    groups = {}
+    for value, key in keys.items():
+        if key:
+            canonical = aliases.get(key)
+            groups.setdefault((canonical or key, canonical), []).append(value)
+
+    return {
+        canonical or " ".join(variants[0].split()): variants
+        for (_, canonical), variants in groups.items()
+        if len(variants) > 1 or (canonical is not None and variants[0] != canonical)
+    }
+
+
+def standardize_categories(series: pd.Series, mapping: dict) -> pd.Series:
+    """Applique une seule fois les correspondances exactes et préserve les valeurs manquantes."""
+    if not mapping:
+        return series
+    standardized = series.astype(object)
+    matched = standardized.notna() & standardized.isin(mapping)
+    standardized.loc[matched] = standardized.loc[matched].map(mapping)
+    return standardized
+
+
+def convert_column_type(series: pd.Series, dtype: str | None) -> pd.Series:
+    if dtype == "int":
+        return pd.to_numeric(series, errors="coerce").round().astype("Int64")
+    if dtype == "float":
+        return pd.to_numeric(series, errors="coerce")
+    if dtype in ("string", "category"):
+        return series.astype(dtype)
+    return series
+
+
+def apply_data_ops(df, ops, *, target=None, categorical=None):
+    """Applique les opérations déterministes du workflow, avant le fit ou en prédiction."""
+    data = df.copy()
+    for col, dtype in ops.get("types", {}).items():
+        if col in data.columns and col != target:
+            data[col] = convert_column_type(data[col], dtype)
+    if target is not None:
+        drops = [c for c in ops.get("drop", []) if c in data.columns and c != target]
+        if drops:
+            data = data.drop(columns=drops)
+        if ops.get("duplicates", True):
+            data = data.drop_duplicates()
+    if categorical is None:
+        _, categorical = column_types(data)
+    for col, mapping in ops.get("category_maps", {}).items():
+        if col in data.columns and col in categorical and mapping:
+            data[col] = standardize_categories(data[col], mapping)
+    return data
+
+
 # ---------------------------------------------------------------- variable cible
 def make_target(series: pd.Series, bins=None) -> pd.Series:
     """Transforme la cible en classes (texte). `bins` découpe une cible numérique par quantiles."""
@@ -83,18 +165,73 @@ def prepare_xy(df: pd.DataFrame, target: str, bins=None, drop_missing=False):
     return data.drop(columns=[target]), y
 
 
-def split_data(X, y, test_size=TEST_SIZE):
+def split_data(X, y, test_size=TEST_SIZE, *, stratify=True):
     """Découpage train/test configurable, stratifié quand c'est possible."""
     test_size = float(test_size)
     if not 0.10 <= test_size <= 0.30:
         raise ValueError("La proportion du test doit être comprise entre 10 % et 30 %.")
     n_test = int(np.ceil(len(y) * test_size))
-    can_stratify = y.value_counts().min() >= 2 and n_test >= y.nunique() and len(y) - n_test >= y.nunique()
+    can_stratify = (stratify and y.value_counts().min() >= 2 and n_test >= y.nunique()
+                    and len(y) - n_test >= y.nunique())
     return train_test_split(X, y, test_size=test_size, random_state=SEED,
                             stratify=y if can_stratify else None)
 
 
+@dataclass
+class WorkflowSplit:
+    train: pd.DataFrame
+    test: pd.DataFrame
+    y_train: pd.Series
+    y_test: pd.Series
+    target_edges: np.ndarray | None = None
+
+
+def apply_target_bins(series, edges):
+    names = [f"C{i + 1} [{edges[i]:.10g} ; {edges[i + 1]:.10g}]" for i in range(len(edges) - 1)]
+    # Les observations hors de l'étendue du train rejoignent la classe extrême.
+    limits = np.r_[-np.inf, edges[1:-1], np.inf]
+    return pd.cut(series, limits, labels=names).astype(str)
+
+
+def prepare_workflow_split(df, target, bins, config):
+    """Partage le découpage et le filtrage des valeurs manquantes entre aperçu et entraînement."""
+    data = apply_data_ops(df, config.get("data_ops", {}), target=target).dropna(subset=[target])
+    if len(data) < 10:
+        raise ValueError("Moins de 10 lignes exploitables. Choisissez une autre méthode pour les valeurs manquantes.")
+    if not data.index.is_unique:
+        data = data.reset_index(drop=True)
+    labels = data[target] if bins else make_target(data[target])
+    train, test, y_train, y_test = split_data(data, labels, config.get("test_size", TEST_SIZE),
+                                             stratify=not bins)
+    missing = [col for col, method in config.get("missing_by_column", {}).items()
+               if method == "Supprimer les lignes" and col in data.columns and col != target]
+    if missing:
+        train, test = train.dropna(subset=missing), test.dropna(subset=missing)
+        y_train, y_test = y_train.loc[train.index], y_test.loc[test.index]
+    if len(train) < 2 or test.empty:
+        raise ValueError("La suppression des valeurs manquantes laisse trop peu de lignes dans train ou test.")
+    edges = None
+    if bins:
+        _, edges = pd.qcut(train[target], q=bins, labels=False, retbins=True, duplicates="drop")
+        if len(edges) < 3:
+            raise ValueError("La cible numérique doit former au moins deux classes dans le Train.")
+        y_train, y_test = apply_target_bins(train[target], edges), apply_target_bins(test[target], edges)
+    return WorkflowSplit(train, test, y_train, y_test, edges)
+
+
 # ---------------------------------------------------------------- outliers
+def iqr_statistics(values):
+    q1, median, q3 = values.quantile([0.25, 0.50, 0.75])
+    iqr = q3 - q1
+    return {"q1": q1, "q3": q3, "iqr": iqr, "median": median,
+            "bounds": (q1 - 1.5 * iqr, q3 + 1.5 * iqr)}
+
+
+def iqr_mask(series, bounds):
+    low, high = bounds
+    return ((series < low) | (series > high)).fillna(False)
+
+
 def iqr_bounds(df: pd.DataFrame) -> dict:
     """Bornes IQR des colonnes numériques (les colonnes binaires ou à IQR nul sont ignorées)."""
     bounds = {}
@@ -102,20 +239,28 @@ def iqr_bounds(df: pd.DataFrame) -> dict:
         values = df[col].dropna()
         if values.nunique() <= 2:
             continue
-        q1, q3 = values.quantile([0.25, 0.75])
-        if q3 > q1:
-            bounds[col] = (q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1))
+        stats = iqr_statistics(values)
+        if stats["iqr"] > 0:
+            bounds[col] = stats["bounds"]
     return bounds
 
 
 def outlier_mask(df: pd.DataFrame, bounds: dict) -> pd.DataFrame:
     mask = pd.DataFrame(False, index=df.index, columns=list(bounds))
-    for col, (low, high) in bounds.items():
-        mask[col] = (df[col] < low) | (df[col] > high)
+    for col, limits in bounds.items():
+        mask[col] = iqr_mask(df[col], limits)
     return mask
 
 
 # ---------------------------------------------------------------- pipeline
+def make_preprocessor(config):
+    options = {key: config[key] for key in ("missing", "encoding", "scaler", "outliers") if key in config}
+    prep = Preprocessor(**options)
+    prep.missing_by_column = {col: method for col, method in config.get("missing_by_column", {}).items()
+                              if method != "Supprimer les lignes"}
+    return prep
+
+
 class Preprocessor:
     """Apprend les paramètres sur l'entraînement (fit) puis les réapplique (transform).
 
