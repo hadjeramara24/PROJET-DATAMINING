@@ -13,8 +13,7 @@ SEPARATORS = {"Détection automatique": None, "Virgule (,)": ",",
 
 
 def show():
-    title("Importer les données",
-          "Chargez un fichier, vérifiez son aperçu et choisissez la variable à prédire.")
+    title("Importer les données", "Chargez un fichier et choisissez la variable à prédire.")
     separator = st.selectbox("Séparateur (fichiers CSV)", list(SEPARATORS))
     uploaded = st.file_uploader("Glissez-déposez votre dataset (CSV, Excel ou ARFF)",
                                 type=["csv", "xlsx", "xlsm", "arff"])
@@ -40,10 +39,6 @@ def show():
     st.success(f"✓ Statut : dataset « {info['name']} » chargé et partagé avec toutes les pages.")
     kpis([("Nom du fichier", info["name"], "Dataset actif", VIOLET), ("Type", info["type"], "Format", PINK),
           ("Lignes", len(df), "Observations", YELLOW), ("Colonnes", df.shape[1], "Variables", TEXT)])
-    with st.container(key="card_preview"):
-        st.subheader("Aperçu du dataset")
-        st.dataframe(df.head(10), hide_index=True)
-
     with st.container(key="card_target"):
         st.subheader("🎯 Variable cible (classe à prédire)")
         columns = list(df.columns)
